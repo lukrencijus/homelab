@@ -41,8 +41,9 @@ SMR (slow, bursty writes). That loop needs some guard rails:
 
 | What | How | Where |
 | :--- | :--- | :--- |
-| All guests except TrueNAS | vzdump snapshot, weekly, keep 3 | TrueNAS NFS |
+| All guests except TrueNAS | vzdump snapshot, weekly, keep 2 | TrueNAS NFS |
 | Host config | `backup-host-config.sh`, weekly, keep 8 | TrueNAS NFS |
+| Photos and media | ZFS snapshots, daily, keep 2 weeks | same pool |
 | Config in this repo | git | GitHub |
 
 ## Hardware transcoding
