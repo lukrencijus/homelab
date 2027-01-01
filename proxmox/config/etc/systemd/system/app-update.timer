@@ -1,0 +1,8 @@
+[Unit]
+Description=Update the apps every Saturday, after the 03:00 backup
+
+[Timer]
+OnCalendar=Sat *-*-* 05:00
+
+[Install]
+WantedBy=timers.target

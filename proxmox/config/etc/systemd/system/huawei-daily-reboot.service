@@ -1,0 +1,8 @@
+[Unit]
+Description=Planned daily reboot of Huawei B525 LTE router
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/huawei-ctl reboot
+# tell internet-watchdog this reboot is planned (starts its grace period); written first in case the router drops the reply
+ExecStartPre=/bin/sh -c "date +%%s > /var/lib/internet-watchdog/last_reboot_huawei"

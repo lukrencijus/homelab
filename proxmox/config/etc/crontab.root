@@ -1,0 +1,3 @@
+# root's crontab (crontab -l)
+0 4 1 * * /usr/bin/systemctl reboot >> /var/log/monthly-reboot.log 2>&1
+0 0 * * 0 /usr/local/bin/update-lxcs.sh >>/var/log/update-lxcs-cron.log 2>&1

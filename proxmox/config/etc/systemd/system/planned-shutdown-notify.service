@@ -1,0 +1,14 @@
+[Unit]
+Description=Tell dietpi watchdog that this shutdown/reboot is planned
+Wants=network-online.target
+After=network-online.target tailscaled.service ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/notify-planned-shutdown.sh
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

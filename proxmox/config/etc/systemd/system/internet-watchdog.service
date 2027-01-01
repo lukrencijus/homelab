@@ -1,0 +1,8 @@
+[Unit]
+Description=Reboot Huawei LTE router when internet is down but gateway is up
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/internet-watchdog
+TimeoutStartSec=90

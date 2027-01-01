@@ -1,0 +1,8 @@
+[Unit]
+Description=Repair the torrent VPN (gluetun in CT106) when it is down
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gluetun-watchdog
+TimeoutStartSec=600

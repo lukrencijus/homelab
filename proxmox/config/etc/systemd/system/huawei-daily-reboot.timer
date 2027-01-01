@@ -1,0 +1,9 @@
+[Unit]
+Description=Reboot Huawei every day 03:30 (before ASUS schedule ~04:00)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Push smartd warnings to ntfy.sh (local mail is not delivered). Topic: /root/ntfy-topic
+TOPIC=$(cat /root/ntfy-topic 2>/dev/null) || exit 0
+[ -n "$TOPIC" ] || exit 0
+curl -s -m 20 -H "Title: SMART: ${SMARTD_DEVICE:-?} ${SMARTD_FAILTYPE:-}" -H "Priority: high" -H "Tags: warning,floppy_disk" \
+  -d "${SMARTD_MESSAGE:-smartd warning} (host $(hostname))" "https://ntfy.sh/$TOPIC" >/dev/null
