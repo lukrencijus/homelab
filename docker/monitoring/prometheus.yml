@@ -66,15 +66,15 @@ scrape_configs:
       - targets: ["http://192.168.8.4:6767"]
         labels:
           service: "Bazarr"
-      - targets: ["http://192.168.8.4:8191"]
+      - targets: ["http://192.168.8.4:8191/docs"]
         labels:
-          service: "Flaresolverr"
+          service: "Byparr"
       - targets: ["http://192.168.8.12"]
         labels:
           service: "Vaultwarden"
-      - targets: ["http://192.168.8.13/api/v1/info/status"]
+      - targets: ["http://192.168.8.13/"]
         labels:
-          service: "Stirling-PDF"
+          service: "BentoPDF"
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target

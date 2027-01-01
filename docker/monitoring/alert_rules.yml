@@ -17,3 +17,107 @@ groups:
         annotations:
           summary: "Lūžo servisas: {{ $labels.service }}"
           description: "Seni, tavo {{ $labels.service }} ({{ $labels.instance }}) nebeatsako! Reikia keltis iš lovos."
+
+  - name: batcave_host
+    rules:
+      - alert: ThinPoolFilling
+        expr: lvm_thin_data_percent > 80 or lvm_thin_metadata_percent > 80
+        for: 10m
+        labels:
+          severity: warning
+          service: "SSD thin pool"
+        annotations:
+          summary: "SSD thin pool {{ $labels.vg }}/{{ $labels.lv }}: {{ $value | printf \"%.1f\" }}%"
+          description: "Seni, SSD thin pool virš 80%. Virš šitos ribos šeštadienio backup'ai nepavyks (snapshot neleidžiamas). Paleisk /usr/local/sbin/pct-fstrim.sh."
+      - alert: ThinPoolMetricsMissing
+        expr: absent(lvm_thin_data_percent) or (time() - node_textfile_mtime_seconds{file=~".*lvm_thin.prom"}) > 1800
+        for: 15m
+        labels:
+          severity: warning
+          service: "SSD thin pool"
+        annotations:
+          summary: "Thin pool metrikos nebeatnaujinamos"
+          description: "lvm-thin-metrics.timer batcave'e neveikia, tai thin pool nebestebimas."
+      - alert: HostDiskFilling
+        expr: (1 - node_filesystem_avail_bytes{fstype=~"ext4|xfs|vfat"} / node_filesystem_size_bytes{fstype=~"ext4|xfs|vfat"}) * 100 > 85
+        for: 15m
+        labels:
+          severity: warning
+          service: "Proxmox diskas"
+        annotations:
+          summary: "batcave {{ $labels.mountpoint }} užimta {{ $value | printf \"%.0f\" }}%"
+          description: "Seni, batcave {{ $labels.mountpoint }} ({{ $labels.device }}) pilnėja."
+      - alert: HostLowMemory
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes * 100 < 10
+        for: 15m
+        labels:
+          severity: warning
+          service: "Proxmox RAM"
+        annotations:
+          summary: "batcave laisvos RAM tik {{ $value | printf \"%.0f\" }}%"
+          description: "Seni, RAM baigiasi jau 15 min. Taip anksčiau ir užšaldavo hostas, pažiūrėk, kuris konteineris ryja."
+      - alert: HostSwapHigh
+        expr: (1 - node_memory_SwapFree_bytes / node_memory_SwapTotal_bytes) * 100 > 50
+        for: 30m
+        labels:
+          severity: warning
+          service: "Proxmox swap"
+        annotations:
+          summary: "batcave swap užimta {{ $value | printf \"%.0f\" }}%"
+          description: "Seni, swap virš 50% jau pusvalandį. RAM per mažai."
+      - alert: CpuHot
+        expr: max by (instance) (node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}) > 85
+        for: 10m
+        labels:
+          severity: warning
+          service: "CPU temperatūra"
+        annotations:
+          summary: "CPU {{ $value }}°C"
+          description: "Seni, procesorius kepa jau 10 min. Patikrink ventiliatorių ir dulkes."
+      - alert: DiskHot
+        expr: smartctl_device_temperature{temperature_type="current"} > 55
+        for: 15m
+        labels:
+          severity: warning
+          service: "Disko temperatūra"
+        annotations:
+          summary: "Diskas {{ $labels.device }}: {{ $value }}°C"
+          description: "Seni, diskas {{ $labels.device }} per karštas. HDD ilgai virš 55°C greičiau miršta."
+
+  - name: batcave_smart
+    rules:
+      - alert: SmartStatusFailed
+        expr: smartctl_device_smart_status == 0
+        for: 5m
+        labels:
+          severity: critical
+          service: "SMART"
+        annotations:
+          summary: "Diskas {{ $labels.device }}: SMART FAILED"
+          description: "Seni, diskas {{ $labels.device }} pats sako, kad miršta. Daryk backup'ą IR keisk diską."
+      - alert: SmartSectorsGrowing
+        expr: delta(smartctl_device_attribute{attribute_value_type="raw",attribute_name=~"Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Reported_Uncorrect"}[6h]) > 0
+        labels:
+          severity: critical
+          service: "SMART"
+        annotations:
+          summary: "Diskas {{ $labels.device }}: {{ $labels.attribute_name }} padaugėjo"
+          description: "Seni, disko {{ $labels.device }} {{ $labels.attribute_name }} per 6 val. padidėjo. Blogų sektorių daugėja, tai ankstyvas gedimo požymis."
+      - alert: SmartPendingSectors
+        expr: smartctl_device_attribute{attribute_value_type="raw",attribute_name=~"Current_Pending_Sector|Offline_Uncorrectable"} > 0
+        for: 30m
+        labels:
+          severity: warning
+          service: "SMART"
+        annotations:
+          summary: "Diskas {{ $labels.device }}: {{ $labels.attribute_name }} = {{ $value }}"
+          description: "Seni, diskas {{ $labels.device }} turi neperskaitomų sektorių."
+      - alert: SmartExporterDown
+        expr: absent(smartctl_device_smart_status)
+        for: 30m
+        labels:
+          severity: warning
+          service: "SMART"
+        annotations:
+          summary: "SMART duomenų nėra"
+          description: "smartctl_exporter batcave'e nieko negrąžina, tai diskų sveikata nebestebima."

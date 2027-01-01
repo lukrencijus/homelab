@@ -1,0 +1,10 @@
+services:
+  bentopdf:
+    image: ghcr.io/alam00000/bentopdf-simple:latest
+    container_name: bentopdf
+    restart: unless-stopped
+    ports:
+      - "80:8080"
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true

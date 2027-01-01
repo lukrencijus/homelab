@@ -1,0 +1,25 @@
+# Alertmanager + blackbox exporter, outside the Portainer stack. Used by app-update.
+services:
+  alertmanager:
+    image: prom/alertmanager:latest
+    container_name: alertmanager
+    restart: always
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
+    ports: ["9093:9093"]
+    networks: [monitoring]
+    volumes:
+      - /opt/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml
+      - am_data:/alertmanager
+  blackbox-exporter:
+    image: prom/blackbox-exporter:latest
+    container_name: blackbox-exporter
+    restart: always
+    networks: [monitoring]
+networks:
+  monitoring:
+    name: monitoring_default
+    external: true
+volumes:
+  am_data:
+    name: c1fbfc57c1da1599c2331a5575ec18f166eaef72c2af627271499a4366e71520
+    external: true
