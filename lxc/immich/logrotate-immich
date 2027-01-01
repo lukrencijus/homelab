@@ -1,0 +1,17 @@
+# Immich (web + machine-learning) logs.
+#
+# Both services write via systemd "StandardOutput=append:", so systemd holds an
+# open fd on the file for the lifetime of the unit. A plain rename-based rotate
+# would leave systemd writing into the renamed inode and the "new" log would
+# stay empty forever -- hence copytruncate. The units open with O_APPEND, so
+# truncating underneath them does not leave a sparse hole.
+/var/log/immich/*.log {
+    su immich immich
+    weekly
+    rotate 8
+    maxsize 25M
+    compress
+    notifempty
+    missingok
+    copytruncate
+}
