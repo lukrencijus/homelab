@@ -1,0 +1,165 @@
+#!/bin/bash
+# Išorinis batcave sargas (dead man's switch). Cron'as paleidžia kas minutę.
+#   batcave-watch                  - vienas patikrinimas
+#   batcave-watch planned poweroff - batcave išjungiamas tyčia (siunčia pats batcave)
+#   batcave-watch planned reboot   - batcave perkraunamas tyčia, turi grįžti per REBOOT_GRACE
+#   batcave-watch planned wake     - siųstas WoL, turi įsijungti per REBOOT_GRACE
+# 2026-12-06: nepavykę pranešimai dedami į eilę ir kartojami kas minutę, kol ntfy priima;
+# žurnalas ant disko (/var/log yra RAMlog, išvalomas kas valandą); jei batcave nepasiekiamas, o
+# Huawei atsako - kaltas ASUS<->Huawei 5 GHz ryšys, tad DietPi pats perkrauna Huawei
+# (ilgą gedimą kartą ištaisė būtent Huawei perkrovimas).
+# Testams: STATE, HOST_URL, PROM_URL, NTFY_URL, DRY_RUN=1 (Huawei neperkraunamas).
+set -uo pipefail
+
+HOST_URL="${HOST_URL:-http://192.168.8.10:9100/metrics}"   # node_exporter ant batcave
+PROM_URL="${PROM_URL:-http://192.168.8.3:9090/-/healthy}"   # Prometheus (CT107)
+GW=192.168.8.1                                  # Huawei - jei jo nėra, kaltas tinklas
+FAILS_BEFORE_ALERT=3                            # minutės be atsako iki pranešimo
+PROM_FAILS_BEFORE_ALERT=5
+REBOOT_GRACE=900                                # 15 min. grįžti po reboot/WoL
+HEAL_AFTER_MIN=15                               # batcave neatsako, Huawei atsako -> perkrauti Huawei
+HEAL_COOLDOWN=$((4 * 3600))                     # tarp DietPi daromų Huawei perkrovimų
+HEAL_MAX_PER_DAY=3
+# Kada leidžiama perkrauti Huawei: tik tada, kai internetas mažiausiai reikalingas.
+# Valandos žemiau yra pavyzdinės - įrašyk savo.
+# DietPi sistemos laikrodis UTC, todėl TZ nurodomas aiškiai. Testams: HEAL_NOW="d HH" (d: 1=pirm ... 7=sekm).
+HEAL_TZ=Europe/Vilnius
+export TZ=$HEAL_TZ                              # pranešimai ir žurnalas Lietuvos laiku, ne UTC (2027-01-01)
+HEAL_DAYS="1 2 3 4 5"                           # darbo dienos dieniniam langui
+HEAL_FROM=12; HEAL_TO=13                        # dieninis langas [nuo, iki)
+NIGHT_FROM=2; NIGHT_TO=5                        # naktinis langas kasdien [nuo, iki)
+STATE="${STATE:-/var/lib/batcave-watch}"
+LOG="$STATE/watch.log"                          # ant SD kortelės, ne RAMlog
+NTFY_URL="${NTFY_URL:-https://ntfy.sh/$(cat /root/ntfy-topic)}"
+mkdir -p "$STATE/outbox"
+now=$(date +%s)
+
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+get() { cat "$STATE/$1" 2>/dev/null || echo "${2:-}"; }
+put() { echo "$2" > "$STATE/$1"; }
+del() { rm -f "$STATE/$1"; }
+send() { # prioritetas, žymos, antraštė, tekstas -> 0 tik jei ntfy priėmė (HTTP 2xx)
+    curl -sf -m 20 -H "Priority: $1" -H "Tags: $2" -H "Title: $3" -d "$4" "$NTFY_URL" >/dev/null
+}
+notify() { # kaip send, bet nepavykus įdeda į eilę - niekas nepasimeta
+    log "PRANEŠIMAS: $3 - $4"
+    send "$@" && return 0
+    local f="$STATE/outbox/$now-$RANDOM"
+    printf '%s\n%s\n%s\n%s\n%s\n' "$now" "$1" "$2" "$3" "$4" > "$f"
+    log "ntfy nepriėmė, į eilę: $3"
+}
+flush_outbox() { # seniausi pirmi; sustoja ties pirma nesėkme
+    local f ts pri tags title msg
+    for f in $(ls "$STATE/outbox" 2>/dev/null | sort); do
+        { read -r ts; read -r pri; read -r tags; read -r title; msg=$(cat); } < "$STATE/outbox/$f"
+        send "$pri" "$tags" "$title" "$msg (vėluoja: įvyko $(date -d @"$ts" '+%m-%d %H:%M'))" || return 0
+        rm -f "$STATE/outbox/$f"; log "eilė: išsiųsta $title"
+    done
+}
+mins() { echo $(( ($1 + 59) / 60 )); }
+heal_window() { # 0 jei dabar leidžiama perkrauti Huawei
+    local d h
+    read -r d h <<<"${HEAL_NOW:-$(TZ=$HEAL_TZ date '+%u %H')}"
+    h=$((10#$h))
+    if [ "$NIGHT_FROM" -gt "$NIGHT_TO" ]; then   # langas per vidurnaktį
+        { [ "$h" -ge "$NIGHT_FROM" ] || [ "$h" -lt "$NIGHT_TO" ]; } && return 0
+    else
+        { [ "$h" -ge "$NIGHT_FROM" ] && [ "$h" -lt "$NIGHT_TO" ]; } && return 0
+    fi
+    [[ " $HEAL_DAYS " == *" $d "* ]] && [ "$h" -ge "$HEAL_FROM" ] && [ "$h" -lt "$HEAL_TO" ]
+}
+heal_huawei() { # batcave neatsako, Huawei atsako
+    local last recent
+    if ! heal_window; then
+        [ -f "$STATE/heal_wait_logged" ] || { log "Huawei neperkraunu - dabar neleidžiamas laikas, laukiu"; touch "$STATE/heal_wait_logged"; }
+        return 0
+    fi
+    rm -f "$STATE/heal_wait_logged"
+    last=$(get heal_last 0)
+    [ $(( now - last )) -ge "$HEAL_COOLDOWN" ] || return 0
+    recent=$(awk -v t=$((now - 86400)) '$1 > t' "$STATE/heal.log" 2>/dev/null | wc -l)
+    [ "$recent" -lt "$HEAL_MAX_PER_DAY" ] || return 0
+    put heal_last "$now"; echo "$now" >> "$STATE/heal.log"   # prieš kvietimą: jokių kartojimų audrų
+    put heal_count $(( $(get heal_count 0) + 1 ))
+    if [ "${DRY_RUN:-0}" = 1 ]; then log "DRY_RUN: būtų perkrautas Huawei"; return 0; fi
+    log "batcave neatsako $(mins $(( now - $(get down_since "$now") ))) min., Huawei atsako -> perkraunu Huawei"
+    timeout 120 /usr/local/sbin/huawei-ctl reboot >> "$LOG" 2>&1 || log "huawei-ctl reboot grąžino klaidą"
+}
+
+if [ "${1:-}" = planned ]; then
+    case "${2:-}" in
+        poweroff) put planned poweroff ;;
+        reboot|wake) put planned "$2 $now" ;;
+        *) echo "naudojimas: $0 planned poweroff|reboot|wake" >&2; exit 1 ;;
+    esac
+    log "planuota: $2"
+    exit 0
+fi
+
+exec 9>"$STATE/lock"; flock -n 9 || exit 0
+[ -f "$LOG" ] && [ "$(wc -l < "$LOG")" -gt 5000 ] && { tail -n 2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; }
+flush_outbox
+
+boot=""
+metrics=$(curl -s -m 15 "$HOST_URL") && boot=$(awk '/^node_boot_time_seconds /{printf "%d", $2}' <<<"$metrics")
+if [ -n "$boot" ]; then
+    planned=$(get planned)
+    if [ -f "$STATE/alerted" ]; then
+        down=$(( now - $(get down_since "$now") ))
+        heals=$(get heal_count 0)
+        extra=""; [ "$heals" -gt 0 ] && extra=" DietPi tuo metu perkrovė Huawei $heals k."
+        notify default "white_check_mark" "batcave vėl gyvas" "batcave vėl atsako. Buvo nepasiekiamas ~$(mins $down) min.$extra"
+    fi
+    last_boot=$(get boot)
+    if [ -n "$last_boot" ] && [ $(( boot - last_boot )) -gt 120 ] && [ -z "$planned" ] && [ ! -f "$STATE/alerted" ]; then
+        notify high "warning" "batcave persikrovė netikėtai" "batcave persikrovė ($(date -d @"$boot" '+%F %T')), bet niekas jo tyčia neperkrovė. Gali būti užšalimas + watchdog arba elektros dingimas."
+    fi
+    [ -n "$planned" ] && log "batcave vėl įjungtas (planuota: $planned)"
+    put boot "$boot"; del planned; del fails; del down_since; del alerted; del heal_count; del heal_wait_logged
+
+    if curl -s -m 15 -o /dev/null -f "$PROM_URL"; then
+        [ -f "$STATE/prom_alerted" ] && notify default "white_check_mark" "Prometheus vėl veikia" "Stebėsena CT107 vėl atsako, Discord įspėjimai vėl veikia."
+        del prom_fails; del prom_alerted
+    else
+        pf=$(( $(get prom_fails 0) + 1 )); put prom_fails "$pf"
+        if [ "$pf" -ge "$PROM_FAILS_BEFORE_ALERT" ] && [ ! -f "$STATE/prom_alerted" ]; then
+            notify high "warning" "Prometheus neveikia" "batcave gyvas, bet Prometheus (CT107, 192.168.8.3:9090) neatsako jau $pf min. Discord įspėjimai neateis, kol nesutvarkysi."
+            put prom_alerted 1
+        fi
+    fi
+    exit 0
+fi
+
+# batcave neatsako
+# Jei DietPi pats nepasiekia Huawei (perkrovimas 03:30, watchdog'as, Wi-Fi), kaltas namų tinklas,
+# o ne batcave - ta minutė neskaičiuojama. Tikras batcave lūžis: Huawei atsako, batcave ne.
+if ! ping -c2 -W2 -q "$GW" >/dev/null 2>&1; then
+    [ -f "$STATE/net_down" ] || { put net_down "$now"; log "Huawei ($GW) nepasiekiamas - tinklo problema, batcave nesmerkiamas"; }
+    exit 0
+fi
+del net_down
+fails=$(( $(get fails 0) + 1 )); put fails "$fails"
+[ -f "$STATE/down_since" ] || put down_since "$now"
+
+read -r kind since <<<"$(get planned)"
+case "${kind:-}" in
+    poweroff) exit 0 ;;
+    reboot|wake)
+        [ $(( now - since )) -lt "$REBOOT_GRACE" ] && exit 0
+        if [ ! -f "$STATE/alerted" ]; then
+            if [ "$kind" = reboot ]; then
+                notify urgent "rotating_light" "batcave neatsikėlė po perkrovimo" "batcave buvo perkrautas tyčia prieš $(mins $(( now - since ))) min., bet vis dar neatsako."
+            else
+                notify urgent "rotating_light" "batcave neįsijungė po WoL" "WoL išsiųstas prieš $(mins $(( now - since ))) min., bet batcave vis dar neatsako. Gali reikėti įjungti mygtuku."
+            fi
+            put alerted 1
+        fi
+        exit 0 ;;
+esac
+
+if [ "$fails" -ge "$FAILS_BEFORE_ALERT" ] && [ ! -f "$STATE/alerted" ]; then
+    notify urgent "rotating_light" "batcave nulūžo" "batcave (192.168.8.10) neatsako jau $fails min., nors Huawei veikia. Arba užšalo batcave, arba nutrūko ASUS-Huawei 5 GHz ryšys. DietPi pats perkraus Huawei, bet tik leidžiamu metu (iki $HEAL_MAX_PER_DAY k. per parą). Prometheus ir Discord įspėjimai dabar neveikia."
+    put alerted 1
+fi
+[ "$fails" -ge "$HEAL_AFTER_MIN" ] && heal_huawei
+exit 0

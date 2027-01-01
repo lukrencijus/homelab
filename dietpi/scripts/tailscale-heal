@@ -1,0 +1,32 @@
+#!/bin/bash
+# Tailscale savaiminis taisymas. Cron'as paleidžia kas minutę.
+# Po kiekvieno Huawei perkrovimo (kasdien 03:30) pasikeičia išorinis IP, o tailscaled dar ~10-16 min
+# bando senu, jau neveikiančiu ryšiu su koordinavimo serveriu - tada dietpi nepasiekiamas per Tailscale.
+# Jei internetas veikia, o ryšio su koordinavimo serveriu nėra 3 min - restartuojam tailscaled.
+set -uo pipefail
+
+BAD_MIN=3          # minutės be ryšio su koordinavimo serveriu iki restarto
+COOLDOWN_MIN=20    # ne dažniau nei kartą per tiek minučių
+STATE=/var/lib/tailscale-heal
+LOG=/var/log/tailscale-heal.log
+mkdir -p "$STATE"
+now=$(date +%s)
+log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+mins_since() { echo $(( (now - $(cat "$STATE/$1" 2>/dev/null || echo 0)) / 60 )); }
+
+exec 9>"$STATE/lock"; flock -n 9 || exit 0
+
+if ! tailscale status 2>/dev/null | grep -q 'Unable to connect to the Tailscale coordination server'; then
+    rm -f "$STATE/bad_since"
+    exit 0
+fi
+# be interneto restartas nepadės - tegul pirma grįžta internetas
+ping -c1 -W3 -q 1.1.1.1 >/dev/null 2>&1 || ping -c1 -W3 -q 9.9.9.9 >/dev/null 2>&1 || exit 0
+
+[ -f "$STATE/bad_since" ] || echo "$now" > "$STATE/bad_since"
+if [ "$(mins_since bad_since)" -ge "$BAD_MIN" ] && [ "$(mins_since last_restart)" -ge "$COOLDOWN_MIN" ]; then
+    log "nėra ryšio su Tailscale koordinavimo serveriu $(mins_since bad_since) min., internetas veikia - restartuoju tailscaled"
+    echo "$now" > "$STATE/last_restart"
+    rm -f "$STATE/bad_since"
+    systemctl restart tailscaled || log "tailscaled restartas nepavyko"
+fi

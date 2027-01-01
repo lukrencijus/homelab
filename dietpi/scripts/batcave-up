@@ -1,0 +1,28 @@
+#!/bin/bash
+set -uo pipefail
+
+MAC="aa:bb:cc:dd:ee:ff"   # your server's MAC
+LOG="/var/log/batcave-up.log"
+RETRIES=4
+DELAY=2
+
+echo "$(date '+%F %T') - WoL trigger started" >> "$LOG"
+
+# Pranešam sargui (batcave-watch), kad įjungimas tyčinis: jei per 15 min. neatsakys, ateis ntfy.
+/usr/local/bin/batcave-watch planned wake || true
+
+# Aptinkam lokalų broadcast adresą (pvz. 192.168.8.255), kad siųstume
+# tikslingai į tinklą, ne tik pasikliautume globaliu 255.255.255.255,
+# kurį kai kurie routeriai/tinklai filtruoja.
+BCAST=$(ip -o -4 addr show scope global | grep -oP 'brd \K[\d.]+' | head -n1)
+
+for i in $(seq 1 "$RETRIES"); do
+    wakeonlan "$MAC" >> "$LOG" 2>&1
+    if [ -n "$BCAST" ]; then
+        wakeonlan -i "$BCAST" "$MAC" >> "$LOG" 2>&1
+    fi
+    echo "$(date '+%F %T') - Attempt $i/$RETRIES sent (bcast: ${BCAST:-default})" >> "$LOG"
+    [ "$i" -lt "$RETRIES" ] && sleep "$DELAY"
+done
+
+echo "$(date '+%F %T') - WoL trigger finished" >> "$LOG"
