@@ -1,0 +1,10 @@
+[Unit]
+Description=Finance app ntfy reminders
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=finance
+WorkingDirectory=/opt/finance-web-app
+EnvironmentFile=/opt/finance-web-app/.env
+ExecStart=/usr/bin/npm run reminders

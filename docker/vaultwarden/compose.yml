@@ -1,0 +1,13 @@
+# Used by app-update. Settings are in vaultwarden.env.
+services:
+  vaultwarden:
+    image: vaultwarden/server:latest
+    container_name: vaultwarden
+    restart: unless-stopped
+    network_mode: bridge
+    ports: ["80:80"]
+    env_file:
+      - path: /opt/vaultwarden/vaultwarden.env
+        format: raw
+    volumes:
+      - /opt/vaultwarden/data:/data

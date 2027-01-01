@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Minimal Huawei HiLink (B525s) API client: info / reboot / setup.
+
+Credentials: /root/.huawei-pass (line 1 = user, line 2 = password, mode 600).
+This B525 resets to factory defaults on every reboot (admin/admin with limited rights, which
+cannot even reboot it) until the web quick setup sets the admin password again;
+restore_default_status=1 flags that state. `setup` redoes the quick-setup password step via the API;
+`reboot` runs it first when needed.
+Usage: huawei-ctl info | huawei-ctl reboot | huawei-ctl setup
+"""
+import base64, hashlib, re, secrets, sys, urllib.request, http.cookiejar
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
+
+ROUTER = "http://192.168.8.1"
+CREDS = "/root/.huawei-pass"
+DEFAULT_CREDS = ("admin", "admin")  # factory default after every reboot
+XML = '<?xml version="1.0" encoding="UTF-8"?>'
+
+
+class Huawei:
+    def __init__(self, base=ROUTER, timeout=10):
+        self.base, self.timeout = base, timeout
+        self.jar = http.cookiejar.CookieJar()
+        self.op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        self.tokens = []
+
+    def _req(self, path, data=None, enc=False):
+        headers = {"X-Requested-With": "XMLHttpRequest"}
+        if data is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8" + (";enc" if enc else "")
+            headers["__RequestVerificationToken"] = self.tokens.pop(0) if self.tokens else self._fresh_token()
+            data = (self._rsa_encrypt(data) if enc else data).encode()
+        r = self.op.open(urllib.request.Request(self.base + path, data=data, headers=headers), timeout=self.timeout)
+        # Tokens from the latest response supersede older ones (login rotates the session)
+        new = [t for h in ("__RequestVerificationTokenone", "__RequestVerificationTokentwo",
+                           "__RequestVerificationToken") for t in (r.headers.get(h) or "").split("#") if t]
+        if new:
+            self.tokens = new
+        root = ET.fromstring(r.read())
+        if root.tag == "error":
+            raise RuntimeError(f"{path}: error {root.findtext('code')}")
+        return root
+
+    def _fresh_token(self):
+        return self._req("/api/webserver/token").findtext("token")[32:]
+
+    def _rsa_encrypt(self, text):
+        # Same as the web UI's doRSAEncrypt(): base64 the payload, RSA PKCS#1 v1.5 each 245-char chunk, hex
+        key = self._req("/api/webserver/publickey")
+        n, e = int(key.findtext("encpubkeyn"), 16), int(key.findtext("encpubkeye"), 16)
+        k = (n.bit_length() + 7) // 8
+        b64 = base64.b64encode(text.encode()).decode()
+        out = ""
+        for i in range(0, len(b64), 245):
+            chunk = b64[i:i + 245].encode()
+            pad = bytes(secrets.choice(range(1, 256)) for _ in range(k - len(chunk) - 3))
+            m = int.from_bytes(b"\x00\x02" + pad + b"\x00" + chunk, "big")
+            out += format(pow(m, e, n), f"0{2 * k}x")
+        return out
+
+    def login(self, user, password):
+        # The web UI page sets the SessionID cookie and embeds the CSRF tokens in <meta> tags
+        html = self.op.open(self.base + "/", timeout=self.timeout).read().decode("utf-8", "replace")
+        self.tokens = re.findall(r'name="csrf_token" content="([^"]+)"', html)
+        if not self.tokens:
+            ses = self._req("/api/webserver/SesTokInfo")
+            self.jar.set_cookie(http.cookiejar.Cookie(
+                0, "SessionID", re.sub(r"^SessionID=", "", ses.findtext("SesInfo")), None, False,
+                "192.168.8.1", False, False, "/", True, False, None, True, None, None, {}))
+            self.tokens = [ses.findtext("TokInfo")]
+        h = lambda s: base64.b64encode(hashlib.sha256(s.encode()).hexdigest().encode()).decode()
+        pw = h(user + h(password) + self.tokens[0])
+        body = (f"{XML}<request><Username>{user}</Username>"
+                f"<Password>{pw}</Password><password_type>4</password_type></request>")
+        self._req("/api/user/login", body)
+
+    def logout(self):
+        self._req("/api/user/logout", f"{XML}<request><Logout>1</Logout></request>")
+
+    def get(self, path):
+        return {c.tag: c.text for c in self._req(path)}
+
+    def is_default(self):
+        return self._req("/api/device/basic_information").findtext("restore_default_status") == "1"
+
+    def reboot(self):
+        self._req("/api/device/control", f"{XML}<request><Control>1</Control></request>")
+
+
+def setup():
+    """Quick-setup password step: admin/admin -> password from CREDS. Returns True if it was needed."""
+    if not Huawei().is_default():
+        return False
+    user, password = open(CREDS).read().splitlines()[:2]
+    hw = Huawei()
+    hw.login(*DEFAULT_CREDS)
+    hw._req("/api/user/password_scram",
+            f"{XML}<request><username>{escape(user)}</username><currentpassword>{escape(DEFAULT_CREDS[1])}"
+            f"</currentpassword><newpassword>{escape(password)}</newpassword></request>", enc=True)
+    # Rest of quicksetup_finish(): keep firmware auto-update on (the user's quick-setup choice),
+    # then clear the flag. Wi-Fi is left alone: the user runs the factory SSID/key anyway.
+    hw = Huawei()
+    hw.login(user, password)
+    hw._req("/api/online-update/autoupdate-config",
+            f"{XML}<request><auto_update>1</auto_update><ui_download>0</ui_download></request>")
+    hw._req("/api/device/basic_information", f"{XML}<request><restore_default_status>0</restore_default_status></request>")
+    hw.logout()
+    print("quick setup redone via API (admin password restored)", file=sys.stderr)
+    return True
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("info", "reboot", "setup"):
+        sys.exit(__doc__)
+    if sys.argv[1] == "setup":
+        print("setup done" if setup() else "router not in factory-default state - nothing to do")
+        return
+    if sys.argv[1] == "reboot":
+        setup()  # the limited default account gets error 100003 on reboot
+    hw = Huawei()
+    # Pick the account up front: failed logins lock the router out
+    if hw.is_default():
+        print("router is in factory-default state - logging in as admin/admin (limited)", file=sys.stderr)
+        hw.login(*DEFAULT_CREDS)
+    else:
+        hw.login(*open(CREDS).read().splitlines()[:2])
+    if sys.argv[1] == "info":
+        info = hw.get("/api/device/information")
+        try:
+            sig = hw.get("/api/device/signal")
+        except RuntimeError:  # not readable with the limited factory-default account
+            sig = {}
+        st = hw.get("/api/monitoring/status")
+        print(f"model={info.get('DeviceName')} fw={info.get('SoftwareVersion')} uptime={info.get('uptime')}")
+        print(f"conn_status={st.get('ConnectionStatus')} net={st.get('CurrentNetworkType')} "
+              f"rsrp={sig.get('rsrp')} rsrq={sig.get('rsrq')} sinr={sig.get('sinr')} band={sig.get('band')}")
+    else:
+        hw.reboot()
+        print("reboot command accepted")
+
+
+if __name__ == "__main__":
+    main()

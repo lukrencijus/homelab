@@ -1,0 +1,18 @@
+[Unit]
+Description=Finance Web App (Next.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=finance
+WorkingDirectory=/opt/finance-web-app
+EnvironmentFile=/opt/finance-web-app/.env
+Environment=NODE_ENV=production
+Environment=PORT=3000
+ExecStart=/usr/bin/npm run start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

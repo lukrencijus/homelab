@@ -1,0 +1,5 @@
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 1 * * 1 root /usr/local/sbin/pct-fstrim.sh 2>&1 | logger -t pct-fstrim
+# Sat 02:00: trim right before the Sat 03:00 vzdump job. LVM refuses snapshots
+# once the thin pool passes 80% (VG has no room to autoextend); 2026-10-03 run failed that way.
+0 2 * * 6 root /usr/local/sbin/pct-fstrim.sh 2>&1 | logger -t pct-fstrim

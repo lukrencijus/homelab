@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""Weekly update of the apps inside the containers (app-update.timer, Sat 05:00, after the vzdump job).
+
+One app at a time: save data -> update -> health check -> on failure restore the old version and data.
+Jumps to a new major version are only reported; do them by hand with:  app-update --only NAME --major
+A release that failed here is skipped until a newer one comes out (--retry ignores that).
+
+Docker apps: data directories are copied with the app stopped, the old image is kept until it passes.
+Other apps:  LVM snapshot of the container disk (pct snapshot refuses containers with bind mounts).
+OS packages are NOT done here (update-lxcs.sh, Sun 00:00); jellyfin* is apt-held so only this updates it.
+
+  app-update [--only a,b] [--major] [--retry] [--check] [--quiet] [--test-fail NAME]
+"""
+import argparse, fcntl, glob, json, os, re, subprocess, sys, time, urllib.request
+
+STATE = "/var/lib/app-update"
+POOL_MAX = 78.0       # thin pool %: LVM refuses snapshots from 80 % on
+BACKUP_MAX_DAYS = 8
+DUMP = "/mnt/pve/backup-truenas/dump"
+SAVE = "/var/lib/app-update"   # inside the containers
+STACK = "/var/lib/docker/volumes/portainer_data/_data/compose/1/docker-compose.yml"
+VOL = "/var/lib/docker/volumes/%s/_data"
+
+
+class Fail(Exception):
+    pass
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def run(cmd, timeout=120, check=True):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                           timeout=timeout, text=True, errors="replace")
+    except subprocess.TimeoutExpired:
+        raise Fail(f"per ilgai truko (> {timeout // 60} min.)")
+    if check and p.returncode:
+        log("FAILED", p.returncode, " ".join(cmd)[:200], "\n" + p.stdout[-3000:])
+        last = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", (p.stdout.strip().splitlines() or ["klaida"])[-1])
+        raise Fail(last.strip()[:150])
+    return p.stdout.strip()
+
+
+def ct(ctid, script, timeout=120, check=True):
+    return run(["pct", "exec", str(ctid), "--", "sh", "-c",
+                "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; " + script], timeout, check)
+
+
+def ver(text):
+    m = re.search(r"\d+(?:\.\d+)+", text or "")
+    return m.group(0) if m else ""
+
+
+def is_major(old, new):
+    return old.split(".")[0] != new.split(".")[0]
+
+
+def newer(new, old):
+    return [int(x) for x in new.split(".")] > [int(x) for x in old.split(".")]
+
+
+def http(url, want=None, timeout=8):
+    args = ["curl", "-sk", "-m", str(timeout), "-w", "\n%{http_code}"] + (url if isinstance(url, list) else [url])
+    body, _, code = run(args, timeout + 5, check=False).rpartition("\n")
+    return code in ("200", "307") and (want is None or want in body)
+
+
+def wait_ok(check, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if check():
+                return True
+        except Exception:      # also half-started apps answering with something unparsable
+            pass
+        time.sleep(4)
+    return False
+
+
+def github_latest(repo):
+    req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
+                                 headers={"User-Agent": "app-update"})
+    try:
+        return ver(json.load(urllib.request.urlopen(req, timeout=20))["tag_name"])
+    except Exception as e:
+        raise Fail(f"nepavyko sužinoti naujausios versijos ({e})")
+
+
+def pool_ok():
+    used = float(run(["lvs", "--noheadings", "-o", "data_percent", "pve/data"]))
+    if used > POOL_MAX:
+        raise Fail(f"serverio SSD per pilnas ({used:.0f} %)")
+
+
+def backup_ok(ctid):
+    files = [f for f in glob.glob(f"{DUMP}/vzdump-lxc-{ctid}-*.tar.zst") if os.path.getsize(f) > 0]
+    if not files or time.time() - max(map(os.path.getmtime, files)) > BACKUP_MAX_DAYS * 86400:
+        raise Fail("nėra šviežios atsarginės kopijos")
+
+
+class Bad:
+    """Releases that failed here, so they are not retried every week."""
+    path = f"{STATE}/bad.json"
+
+    @classmethod
+    def load(cls):
+        try:
+            return json.load(open(cls.path))
+        except (OSError, ValueError):
+            return {}
+
+    @classmethod
+    def put(cls, name, what):
+        d = cls.load()
+        d[name] = what
+        json.dump(d, open(cls.path, "w"))
+
+
+# ---------------------------------------------------------------- Docker apps
+def label(img):
+    return "docker image inspect -f '{{index .Config.Labels \"org.opencontainers.image.version\"}}' " + img
+
+
+def binary(entry, args):
+    return lambda img: f"docker run --rm --network none --entrypoint {entry} {img} {args} 2>&1 | head -1"
+
+
+class Docker:
+    def __init__(self, name, ctid, file, project, check, data, services=None, version=label, versioned=True):
+        self.name, self.ct, self.file, self.project = name, ctid, file, project
+        self.check, self.data, self.version, self.versioned = check, data, version, versioned
+        self.services = services or [name]
+        self.save = f"{SAVE}/{name}"
+
+    def compose(self, args, timeout=300):
+        return ct(self.ct, f"docker compose -p {self.project} -f {self.file} {args}", timeout)
+
+    def up(self):
+        for i, s in enumerate(self.services):
+            # later services live in the first one's network namespace, so always recreate them
+            self.compose(f"up -d --no-deps {'--force-recreate' if i else ''} {s}")
+            if i == 0 and len(self.services) > 1:
+                wait_ok(self.first_healthy, 90)
+
+    def first_healthy(self):
+        return ct(self.ct, "docker inspect -f '{{.State.Health.Status}}' " + self.services[0]) == "healthy"
+
+    def healthy(self, fail=False):
+        if fail or not wait_ok(self.check, 240):
+            return False
+        time.sleep(15)   # crash loops look fine for a moment
+        loops = ct(self.ct, "docker inspect -f '{{.RestartCount}}' " + " ".join(self.services)).split()
+        return set(loops) == {"0"} and bool(wait_ok(self.check, 30))
+
+    def update(self, o):
+        names = self.services
+        refs = [ct(self.ct, "docker inspect -f '{{.Config.Image}}' " + n) for n in names]
+        refs = [r if ":" in r.rsplit("/", 1)[-1] else r + ":latest" for r in refs]
+        old = [ct(self.ct, "docker inspect -f '{{.Image}}' " + n) for n in names]
+        keep = [f"app-update/{n}:old" for n in names]
+        if not wait_ok(self.check, 15):
+            raise Fail("neveikė dar prieš atnaujinimą, todėl neliečiau")
+        pool_ok()
+        size = sum(int(ct(self.ct, "docker image inspect -f '{{.Size}}' " + i)) for i in old) // 1048576
+        data = sum(int(x) for x in ct(self.ct, f"du -smc {' '.join(self.data)} | tail -1 | cut -f1").split()) if self.data else 0
+        free = int(ct(self.ct, "df -Pm /var/lib | tail -1 | awk '{print $4}'"))
+        # compressed layers + unpacked layers + data copy
+        need = int(size * 1.3) + data + 300
+        if free < need:
+            raise Fail(f"konteineryje trūksta vietos (laisva {free} MB, reikia ~{need} MB)")
+        for o_id, k in zip(old, keep):
+            ct(self.ct, f"docker tag {o_id} {k}")
+        pulled = False
+        try:
+            for r in refs:
+                ct(self.ct, f"docker pull -q {r}", 1500)
+            new = [ct(self.ct, "docker image inspect -f '{{.Id}}' " + r) for r in refs]
+            if new == old:
+                return None
+            pulled = True
+            desc, major = [], False
+            for n, k, r, a, b in zip(names, keep, refs, old, new):
+                if a == b:
+                    continue
+                va, vb = ver(ct(self.ct, self.version(k), check=False)), ver(ct(self.ct, self.version(r), check=False))
+                if va and vb:
+                    major |= is_major(va, vb)
+                    desc.append(("" if n == names[0] else n + " ") + (f"{va} → {vb}" if va != vb else f"{va} (perkurta)"))
+                elif self.versioned and len(names) == 1:
+                    major = True
+                    desc.append("nežinoma versija")
+                else:
+                    desc.append("nauja laida")
+            desc = ", ".join(desc)
+            if o.check or (major and not o.major) or (Bad.load().get(self.name) == new and not o.retry):
+                self.retag(keep, refs, old, new)
+                pulled = False
+                return Held(desc, major and not o.major, not o.check and not major)
+            return self.swap(o, desc, refs, old, new, keep)
+        except Fail:
+            if pulled:      # nothing was swapped: put the tags back
+                self.retag(keep, refs, old, new, check=False)
+            raise
+        finally:
+            ct(self.ct, "docker rmi " + " ".join(keep), check=False)
+
+    def retag(self, keep, refs, old, new, check=True):
+        for k, r, a, b in zip(keep, refs, old, new):
+            if a != b:
+                ct(self.ct, f"docker tag {k} {r}", check=check)
+                ct(self.ct, f"docker rmi {b}", check=False)
+
+    def swap(self, o, desc, refs, old, new, keep):
+        log(self.name, "updating", desc)
+        all_c = " ".join(reversed(self.services))
+        ct(self.ct, f"docker stop -t 60 {all_c}", 200)
+        try:
+            ct(self.ct, f"rm -rf {self.save} && mkdir -p -m 700 {self.save} && " +
+               "".join(f"cp -a {d} {self.save}/{i} && " for i, d in enumerate(self.data)) + "true", 600)
+        except Fail:
+            ct(self.ct, "docker start " + " ".join(self.services), 200, check=False)
+            raise
+        why = ""
+        try:
+            self.up()
+            good = self.healthy(o.test_fail == self.name)
+        except Exception as e:
+            good, why = False, f" ({e})"
+        if good:
+            ct(self.ct, f"rm -rf {self.save}")
+            ct(self.ct, "docker rmi " + " ".join(keep), check=False)
+            ct(self.ct, "docker rmi " + " ".join(a for a, b in zip(old, new) if a != b), check=False)
+            return desc
+        log(self.name, "unhealthy, restoring", ct(self.ct, "docker logs --tail 40 " + self.services[0], check=False)[-3000:])
+        try:
+            ct(self.ct, f"docker stop -t 30 {all_c}", 200, check=False)
+            for i, d in enumerate(self.data):
+                ct(self.ct, f"[ -d {self.save}/{i} ] && find {d} -mindepth 1 -delete && cp -a {self.save}/{i}/. {d}/", 600)
+            for k, r in zip(keep, refs):
+                ct(self.ct, f"docker tag {k} {r}")
+            self.up()
+            ok = self.healthy()
+        except Exception as e:
+            ok, why = False, f" ({e})"
+        if not ok:
+            raise Broken(f"{desc}: nepavyko ir NEPAVYKO grąžinti senos versijos{why}. Duomenų kopija: CT{self.ct} {self.save}")
+        ct(self.ct, f"rm -rf {self.save}")
+        for a, b in zip(old, new):
+            if a != b:
+                ct(self.ct, f"docker rmi {b}", check=False)
+        if o.test_fail != self.name:
+            Bad.put(self.name, new)
+        raise Fail(f"{desc}: po atnaujinimo neveikė{why}, grąžinta sena versija")
+
+
+class Held:
+    def __init__(self, text, major, bad):
+        self.text, self.major, self.bad = text, major, bad
+
+
+class Broken(Fail):
+    """Update failed and the rollback did too: needs a human now."""
+
+
+# ------------------------------------------- apps installed directly in a CT
+class Native:
+    """find() -> (old, new) or None; do(new); check(new or None)."""
+    def __init__(self, name, ctid, find, do, check, before=None, after=None):
+        self.name, self.ct, self.find, self.do, self.check = name, ctid, find, do, check
+        self.before, self.after = before, after
+        self.origin, self.snap = f"pve/vm-{ctid}-disk-0", f"appupd-{ctid}"
+
+    def update(self, o):
+        found = self.find()
+        if not found:
+            return None
+        old, new = found
+        desc = f"{old} → {new}"
+        major = is_major(ver(old), ver(new)) if ver(old) and ver(new) else False
+        bad = Bad.load().get(self.name) == new and not o.retry
+        if o.check or bad or (major and not o.major):
+            return Held(desc, major and not o.major, bad)
+        if not wait_ok(lambda: self.check(None), 15):
+            raise Fail("neveikė dar prieš atnaujinimą, todėl neliečiau")
+        pool_ok()
+        if "lock:" in run(["pct", "config", str(self.ct)]):
+            raise Fail("konteineris užrakintas")
+        if run(["lvs", f"pve/{self.snap}"], check=False).find("Failed to find") < 0:
+            raise Fail(f"liko sena momentinė kopija pve/{self.snap}, reikia pažiūrėti")
+        log(self.name, "updating", desc)
+        note = self.before() if self.before else None
+        run(["lvcreate", "-s", "-kn", "-n", self.snap, self.origin])
+        why = ""
+        try:
+            self.do(new)
+            good = o.test_fail != self.name and wait_ok(lambda: self.check(new), 300)
+            if good:
+                time.sleep(15)
+                good = wait_ok(lambda: self.check(new), 30)
+        except Exception as e:
+            good, why = False, f" ({e})"
+        if good:
+            run(["lvremove", "-y", f"pve/{self.snap}"])
+            extra = self.after(note) if self.after else ""
+            return desc + extra
+        log(self.name, "unhealthy, rolling the container disk back")
+        try:
+            run(["pct", "stop", str(self.ct)], 180)
+            run(["lvchange", "-an", self.origin])
+            run(["lvconvert", "-y", "--merge", f"pve/{self.snap}"], 600)
+            run(["pct", "start", str(self.ct)], 180)
+            ok = wait_ok(lambda: self.check(None), 300)
+        except Exception as e:
+            ok, why = False, f" ({e})"
+        if not ok:
+            raise Broken(f"{desc}: nepavyko ir NEPAVYKO grąžinti senos versijos{why}. Yra savaitinė CT{self.ct} kopija")
+        if o.test_fail != self.name:
+            Bad.put(self.name, new)
+        raise Fail(f"{desc}: po atnaujinimo neveikė{why}, grąžinta sena versija")
+
+
+def community(ctid, timeout):
+    """community-scripts updater, unattended (TERM=dumb breaks it, PHS_SILENT skips its menu)."""
+    out = ct(ctid, "export PHS_SILENT=1 TERM=xterm-256color; /usr/bin/update", timeout)
+    log("\n".join(l for l in out.splitlines()[-25:]))
+
+
+# Immich: the community script pins the release it was tested with
+def immich_find():
+    old = ver(ct(103, "cat /root/.immich"))
+    src = run(["curl", "-fsSL", "-m", "30",
+               "https://raw.githubusercontent.com/community-scripts/ProxmoxVE/main/ct/immich.sh"])
+    m = re.search(r'^\s*RELEASE="v?([\d.]+)"', src, re.M)
+    if not m:
+        raise Fail("nepavyko sužinoti naujausios versijos")
+    return (old, m.group(1)) if newer(m.group(1), old) else None
+
+
+def immich_check(new):
+    return http("http://192.168.8.8:2283/api/server/ping", "pong") and \
+        (not new or "%s.%s.%s" % tuple(json.loads(run(["curl", "-s", "-m", "8", "http://192.168.8.8:2283/api/server/version"]))[k]
+                                       for k in ("major", "minor", "patch")) == new)
+
+
+def npm_version():
+    v = json.loads(run(["curl", "-s", "-m", "8", "http://192.168.8.7:81/api/"]))["version"]
+    return f"{v['major']}.{v['minor']}.{v['revision']}"
+
+
+def npm_find():
+    old, new = npm_version(), github_latest("NginxProxyManager/nginx-proxy-manager")
+    return (old, new) if newer(new, old) else None
+
+
+def npm_do(_):
+    # building the frontend needs 2 cores / 2 GB; the container normally has 1 / 256 MB
+    conf = dict(re.findall(r"^(cores|memory): (\d+)$", run(["pct", "config", "104"]), re.M))
+    run(["pct", "set", "104", "--cores", "2", "--memory", "2048"])
+    try:
+        # the extra core shows up only when pvestatd rebalances the cpusets, some seconds later
+        if not wait_ok(lambda: int(ct(104, "nproc")) >= 2, 120):
+            raise Fail("konteineris negavo antro branduolio")
+        community(104, 3600)
+    finally:
+        run(["pct", "set", "104", "--cores", conf["cores"], "--memory", conf["memory"]])
+
+
+def npm_check(new):
+    return http(["--resolve", "photos.batcave.lan:443:192.168.8.7", "https://photos.batcave.lan/api/server/ping"], "pong") \
+        and (not new or npm_version() == new)
+
+
+def pihole_versions():
+    return re.findall(r"(Core|Web|FTL) version is v?([\d.]+) \(Latest: v?([\d.]+)\)", ct(102, "pihole version"))
+
+
+def pihole_find():
+    ct(102, "pihole updatechecker", check=False)
+    v = pihole_versions()
+    if len(v) != 3:
+        raise Fail("nepavyko perskaityti versijos")
+    old, new = [x[1] for x in v], [x[2] for x in v]
+    if not any(newer(n, o) for o, n in zip(old, new)):
+        return None
+    return old[0] + "/" + old[2], new[0] + "/" + new[2]
+
+
+def pihole_check(new):
+    return http("http://192.168.8.9/admin/login") and bool(ver(run(["dig", "+short", "+time=3", "+tries=1", "google.com", "@192.168.8.9"])))
+
+
+JF = "jellyfin jellyfin-server jellyfin-web"
+
+
+def jellyfin_find():
+    ct(105, "apt-get update -qq; apt-mark hold " + JF, 300)
+    inst, cand = re.findall(r"(?:Installed|Candidate): (\S+)", ct(105, "apt-cache policy jellyfin-server"))[:2]
+    return (ver(inst), ver(cand)) if inst != cand else None
+
+
+def jellyfin_do(_):
+    ct(105, f"apt-mark unhold {JF}; DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confold "
+            f"install -y --only-upgrade {JF}; r=$?; apt-mark hold {JF}; exit $r", 1200)
+
+
+def jellyfin_accel():
+    return ct(105, "grep -E '<(HardwareAccelerationType|VaapiDevice|EnableTonemapping)>' /etc/jellyfin/encoding.xml", check=False)
+
+
+def jellyfin_after(before):
+    return "" if jellyfin_accel() == before else " (DĖMESIO: pasikeitė vaizdo spartinimo nustatymai)"
+
+
+GIT = "runuser -u finance -- git -C /opt/finance-web-app "
+
+
+def finance_find():
+    ct(109, GIT + "fetch -q origin master", 120)
+    n = int(ct(109, GIT + "rev-list --count HEAD..origin/master"))
+    return (ct(109, GIT + "rev-parse --short HEAD"), ct(109, GIT + "rev-parse --short origin/master")) if n else None
+
+
+def finance_check(new):
+    return http("http://192.168.8.11:3000/") and (not new or ct(109, GIT + "rev-parse --short HEAD") == new)
+
+
+class Finance(Native):
+    pass
+
+
+# ------------------------------------------------------------------- the list
+def url(u, want=None):
+    return lambda: http(u, want)
+
+
+def vpn_ok():
+    home = run(["curl", "-s", "-m", "8", "https://api.ipify.org"])
+    ip = ct(106, "docker exec qbittorrent curl -s -m 8 https://api.ipify.org")
+    return bool(ver(ip)) and ip != home and http("http://192.168.8.4:8080/")
+
+
+def stack(name, check, data, **kw):
+    return Docker(name, 106, STACK, "media-stack", check, data, **kw)
+
+
+MED = "http://192.168.8.4:"
+MON = "http://192.168.8.3:"
+BENTO = lambda img: f"docker run --rm --network none --entrypoint sh {img} -c \"grep -ohE 'v?[0-9]+[.][0-9]+[.][0-9]+' /usr/share/nginx/html/index.html | head -1\""
+
+APPS = [
+    stack("radarr", url(MED + "7878/ping", "OK"), [VOL % "media-stack_radarr-config"]),
+    stack("sonarr", url(MED + "8989/ping", "OK"), [VOL % "media-stack_sonarr-config"]),
+    stack("prowlarr", url(MED + "9696/ping", "OK"), [VOL % "media-stack_prowlarr-config"]),
+    stack("bazarr", url(MED + "6767/", "Bazarr"), [VOL % "media-stack_bazarr-config"]),
+    stack("seerr", url(MED + "5055/api/v1/status", "version"), ["/root/jellyseerr-config"]),
+    # its image carries no version number, only a commit id
+    stack("byparr", lambda: ct(106, "docker exec prowlarr curl -s -m 5 -o /dev/null -w '%{http_code}' http://byparr:8191/docs") == "200",
+          [], versioned=False),
+    stack("gluetun", vpn_ok, [VOL % "media-stack_gluetun-config", VOL % "media-stack_qbit-config"],
+          services=["gluetun", "qbittorrent"], versioned=False),
+    Docker("prometheus", 107, STACK, "monitoring", url(MON + "9090/-/healthy", "Healthy"),
+           [VOL % "monitoring_prometheus_data"], version=binary("/bin/prometheus", "--version")),
+    Docker("grafana", 107, STACK, "monitoring", url(MON + "3000/api/health", "ok"),
+           [VOL % "monitoring_grafana_data"], version=binary("grafana", "server -v")),
+    Docker("alertmanager", 107, "/opt/monitoring/extra-compose.yml", "monitoring-extra", url(MON + "9093/-/healthy", "OK"),
+           [VOL % "c1fbfc57c1da1599c2331a5575ec18f166eaef72c2af627271499a4366e71520"], version=binary("/bin/alertmanager", "--version")),
+    Docker("blackbox-exporter", 107, "/opt/monitoring/extra-compose.yml", "monitoring-extra",
+           lambda: "Healthy" in ct(107, "docker exec blackbox-exporter wget -qO- http://localhost:9115/-/healthy"), [],
+           version=binary("/bin/blackbox_exporter", "--version")),
+    Docker("portainer-106", 106, "/opt/portainer/compose.yml", "portainer", url("https://192.168.8.4:9443/api/status", "Version"),
+           [VOL % "portainer_data"], services=["portainer"], version=binary("/portainer", "--version")),
+    Docker("portainer-107", 107, "/opt/portainer/compose.yml", "portainer", url("https://192.168.8.3:9443/api/status", "Version"),
+           [VOL % "portainer_data"], services=["portainer"], version=binary("/portainer", "--version")),
+    Docker("vaultwarden", 110, "/opt/vaultwarden/compose.yml", "vaultwarden", url("http://192.168.8.12/alive"),
+           ["/opt/vaultwarden/data"]),
+    Docker("bentopdf", 111, "/opt/bentopdf/docker-compose.yml", "bentopdf", url("http://192.168.8.13/"), [], version=BENTO),
+    Native("pihole", 102, pihole_find, lambda n: ct(102, "pihole -up", 1200), pihole_check),
+    Native("jellyfin", 105, jellyfin_find, jellyfin_do, lambda n: http("http://192.168.8.6:8096/health", "Healthy"),
+           jellyfin_accel, jellyfin_after),
+    Native("nginx-proxy-manager", 104, npm_find, npm_do, npm_check),
+    Native("finance", 109, finance_find, lambda n: ct(109, "/usr/local/bin/finance-update", 1800), finance_check),
+    Native("immich", 103, immich_find, lambda n: community(103, 7200), immich_check),
+]
+
+
+def extras():
+    """Things that are only reported: Proxmox, TrueNAS and last week's OS package run."""
+    out = []
+    try:
+        n = len([l for l in run(["apt-get", "-s", "dist-upgrade"], 120).splitlines() if l.startswith("Inst ")])
+        if n:
+            out.append(f"Proxmox: {n} paketai")
+    except Fail:
+        pass
+    try:
+        d = json.loads(run(["qm", "guest", "exec", "101", "--timeout", "40", "--", "midclt", "call", "update.status"], 60))
+        v = ((json.loads(d["out-data"]).get("status") or {}).get("new_version") or {}).get("version")
+        if v:
+            out.append(f"TrueNAS: {v}")
+    except (Fail, ValueError, KeyError):
+        pass
+    try:
+        with open("/var/log/update-lxcs-cron.log", errors="replace") as f:
+            last = re.split(r"\n (?=(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) )", f.read())[-1]
+        for block in last.split("[Info] Updating ")[1:]:
+            if re.search(r"^E: |\[Error\]", block, re.M):
+                out.append("Sistemos paketai: klaida konteineryje " + block.split("(")[0].strip())
+    except OSError:
+        pass
+    return out
+
+
+def notify(title, text, prio):
+    try:
+        topic = open("/root/ntfy-topic").read().strip()
+    except OSError:
+        return
+    for _ in range(5):
+        if subprocess.run(["curl", "-sf", "-m", "20", "-H", f"Title: {title}", "-H", f"Priority: {prio}", "-H", "Tags: package",
+                           "--data-binary", text[:3900], f"https://ntfy.sh/{topic}"], stdout=subprocess.DEVNULL).returncode == 0:
+            return
+        time.sleep(60)
+    log("ntfy send failed")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--only", help="comma separated app names")
+    p.add_argument("--major", action="store_true", help="allow a new major version (only with --only)")
+    p.add_argument("--retry", action="store_true", help="try a release again that failed before")
+    p.add_argument("--check", action="store_true", help="only report what would be updated")
+    p.add_argument("--quiet", action="store_true", help="no ntfy")
+    p.add_argument("--test-fail", metavar="NAME", help="pretend NAME is unhealthy after its update (tests the rollback)")
+    o = p.parse_args()
+    only = o.only.split(",") if o.only else None
+    if only and set(only) - {a.name for a in APPS}:
+        p.error("unknown app; known: " + " ".join(a.name for a in APPS))
+    if o.major and not only:
+        p.error("--major needs --only")
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(f"{STATE}/lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit("app-update is already running")
+    end = time.time() + 3 * 3600
+    while subprocess.run(["pgrep", "-x", "vzdump"], stdout=subprocess.DEVNULL).returncode == 0 and time.time() < end:
+        log("waiting for the backup job")
+        time.sleep(60)
+
+    apps = [a for a in APPS if not only or a.name in only]
+    if not o.check:
+        for c in sorted({a.ct for a in apps}):
+            ct(c, "apt-get clean", check=False)      # old .deb files filled CT111 in 2026-12
+            run(["pct", "fstrim", str(c)], 600, check=False)
+    done, held, failed, broken = [], [], [], False
+    for a in apps:
+        try:
+            if not o.check:
+                backup_ok(a.ct)
+            if a.name == "gluetun":
+                run(["systemctl", "stop", "gluetun-watchdog.timer"])
+            r = a.update(o)
+        except Exception as e:
+            broken |= isinstance(e, Broken)
+            if not isinstance(e, Fail):
+                log(a.name, "unexpected", repr(e))
+            failed.append(f"{a.name}: {e}")
+            log(a.name, "FAILED", e)
+            continue
+        finally:
+            if a.name == "gluetun":
+                run(["systemctl", "start", "gluetun-watchdog.timer"], check=False)
+        if isinstance(r, Held):
+            held.append(f"{a.name} {r.text}" + (" (anksčiau nepavyko, laukiu naujesnės)" if r.bad else ""))
+            log(a.name, "held", r.text, "major" if r.major else "")
+        elif r:
+            done.append(f"{a.name} {r}")
+            log(a.name, "OK", r)
+        else:
+            log(a.name, "already current")
+    if not o.check:
+        for c in sorted({a.ct for a in apps}):
+            run(["pct", "fstrim", str(c)], 600, check=False)
+    parts = []
+    if failed:
+        parts.append("Nepavyko:\n" + "\n".join(failed))
+    if done:
+        parts.append("Atnaujinta:\n" + "\n".join(done))
+    if held:
+        parts.append("Laukia tavęs (didelis šuolis):\n" + "\n".join(held))
+    if not only:
+        x = extras()
+        if x:
+            parts.append("Galima atnaujinti rankomis / pastabos:\n" + "\n".join(x))
+    text = "\n\n".join(parts) or "Viskas jau naujausia."
+    print(text)
+    if not o.quiet and not o.check:
+        title = "batcave: programa NEVEIKIA po atnaujinimo" if broken else \
+            "batcave: kai kas neatsinaujino" if failed else "batcave: programos atnaujintos"
+        notify(title, text, "urgent" if broken else "high" if failed else "default")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,33 @@
+#!/bin/bash
+# Updates the finance web app to the latest master and restarts it.
+set -e
+APP=/opt/finance-web-app
+run() { runuser -u finance -- "$@"; }
+
+echo "==> Checking for updates"
+run git -C $APP fetch origin master
+if [ -z "$(run git -C $APP log --oneline HEAD..origin/master)" ]; then
+    echo "Already up to date. Nothing to do."
+    exit 0
+fi
+run git -C $APP log --oneline HEAD..origin/master
+
+echo "==> Stopping app and backing up database"
+systemctl stop finance-app
+mkdir -p /root/db-backups
+cp $APP/prisma/prod.db /root/db-backups/prod.db.$(date +%Y%m%d-%H%M%S)
+ls -1t /root/db-backups/prod.db.* | tail -n +11 | xargs -r rm   # keep newest 10
+
+echo "==> Pulling, installing, migrating, building"
+cd $APP
+run git merge --ff-only origin/master
+run npm install --no-audit --no-fund
+run npx prisma migrate deploy
+run npx prisma generate
+run npm run build
+
+echo "==> Restarting app"
+systemctl start finance-app
+sleep 5
+systemctl is-active finance-app
+echo "==> Now on: $(run git -C $APP log --oneline -1)"

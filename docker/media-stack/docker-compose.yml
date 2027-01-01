@@ -11,8 +11,6 @@ services:
       - 8080:8080 # qBittorrent WebUI
       - 6881:6881 # Torrent Port
       - 6881:6881/udp
-      - 9696:9696 # Prowlarr
-      - 8191:8191 # FlareSolverr
     volumes:
       - gluetun-config:/gluetun
     environment:
@@ -24,6 +22,10 @@ services:
       - VPN_PORT_FORWARDING=on
       - VPN_PORT_FORWARDING_PROVIDER=private internet access
       - UPDATER_PERIOD=24h
+      # Auto-sync the PIA forwarded port into qBittorrent (added 2026-09-15)
+      - QBT_USER=${QBT_USER}
+      - QBT_PASS=${QBT_PASS}
+      - 'VPN_PORT_FORWARDING_UP_COMMAND=/bin/sh -c ''for i in 1 2 3 4 5 6 7 8 9 10 11 12; do wget -qO /dev/null --save-cookies /tmp/qbt.c --keep-session-cookies --post-data "username=$$QBT_USER&password=$$QBT_PASS" http://127.0.0.1:8080/api/v2/auth/login && wget -qO /dev/null --load-cookies /tmp/qbt.c --post-data "json={\"listen_port\":{{PORTS}}}" http://127.0.0.1:8080/api/v2/app/setPreferences && rm -f /tmp/qbt.c && echo qbittorrent listen port set to {{PORTS}} && exit 0; sleep 10; done; rm -f /tmp/qbt.c; echo qbittorrent port update FAILED; exit 1'''
     healthcheck:
       test: ping -c 1 www.google.com || exit 1
       interval: 20s
@@ -49,19 +51,22 @@ services:
       gluetun:
         condition: service_healthy
 
-  # FLARESOLVERR
-  flaresolverr:
-    image: flaresolverr/flaresolverr:latest
-    container_name: flaresolverr
+  # BYPARR - solves Cloudflare checks for Prowlarr; FlareSolverr failed at it (2027-01-01)
+  byparr:
+    image: ghcr.io/thephaseless/byparr:latest
+    container_name: byparr
     environment:
-      - LOG_LEVEL=info
       - TZ=Europe/Vilnius
-      - CAPTCHA_SOLVER=none
-    network_mode: "service:gluetun"
+      - BROWSER_TELEMETRY=false
+      - MAX_CONCURRENT_BROWSERS=1
+    dns:
+      - 1.1.1.1
+      - 9.9.9.9
+    ports:
+      - 8191:8191 # probed by blackbox exporter (CT107)
+    mem_limit: 1500m
+    shm_size: 256m
     restart: unless-stopped
-    depends_on:
-      gluetun:
-        condition: service_healthy
 
   # PROWLARR
   prowlarr:
@@ -73,11 +78,14 @@ services:
       - TZ=Europe/Vilnius
     volumes:
       - prowlarr-config:/config
-    network_mode: "service:gluetun"
+    # Off the VPN since 2026-09-29: docker DNS broke inside gluetun after a VPN reconnect, and Telia DNS
+    # blocks tracker sites, so use a public resolver. qBittorrent stays on the VPN.
+    dns:
+      - 1.1.1.1
+      - 9.9.9.9
+    ports:
+      - 9696:9696
     restart: unless-stopped
-    depends_on:
-      gluetun:
-        condition: service_healthy
 
   # RADARR
   radarr:
@@ -124,6 +132,7 @@ services:
     volumes:
       - /root/jellyseerr-config:/app/config
     restart: unless-stopped
+
 
   # BAZARR - Subtitles manager
   bazarr:

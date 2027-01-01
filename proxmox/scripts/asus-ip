@@ -1,0 +1,11 @@
+#!/bin/bash
+# Prints the ASUS media bridge's current IP. Its DHCP lease comes from the Huawei, which forgets all
+# leases on every reboot (factory reset), so the address changes (.129 -> .102 on 2026-10-18).
+MAC=aa:bb:cc:dd:ee:ff   # your ASUS's MAC, lower case
+find_ip() { ip neigh show dev vmbr0 | awk -v m="$MAC" 'tolower($0) ~ m && $1 ~ /^192\.168\.8\./ {print $1; exit}'; }
+ip=$(find_ip)
+if [ -z "$ip" ]; then
+    nmap -sn -n 192.168.8.100-254 >/dev/null 2>&1   # populate the ARP table
+    ip=$(find_ip)
+fi
+[ -n "$ip" ] && echo "$ip"

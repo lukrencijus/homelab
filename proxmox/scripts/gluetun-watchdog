@@ -1,0 +1,113 @@
+#!/bin/bash
+# Self-healing for the torrent VPN (gluetun in CT106). Run every minute by gluetun-watchdog.timer.
+#   gluetun not healthy FAIL_MIN (and home internet works) -> refresh PIA server list over the normal
+#     connection, restart gluetun, then qbittorrent (it lives in gluetun's network namespace).
+#     gluetun itself refreshes the list only through a working tunnel, so it cannot recover when PIA
+#     moves its servers (2026-12-29 outage). Retried every RETRY_MIN.
+#   gluetun healthy but qbittorrent has no tun0 -> restart qbittorrent (stale namespace).
+#   container stopped -> alert only: it may have been stopped on purpose.
+# ntfy: one message when fixed, or one when the fix failed plus one on recovery. No reminders.
+CT=106
+FAIL_MIN=${FAIL_MIN:-5}
+RETRY_MIN=${RETRY_MIN:-60}
+STATE=${STATE:-/var/lib/gluetun-watchdog}
+mkdir -p "$STATE"
+now=$(date +%s)
+
+ntfy() {  # title, message, priority
+    local topic; topic=$(cat /root/ntfy-topic 2>/dev/null) || return 0
+    curl -sf -m 20 --retry 3 -H "Title: $1" -H "Priority: ${3:-default}" -H "Tags: lock" \
+        -d "$2" "https://ntfy.sh/$topic" >/dev/null || echo "ntfy send failed: $1"
+}
+ct() { timeout "$1" pct exec $CT -- "${@:2}"; }
+mins_since() { echo $(( (now - $(cat "$1" 2>/dev/null || echo 0)) / 60 )); }
+internet_up() {
+    local t
+    for t in 1.1.1.1 9.9.9.9 8.8.8.8; do ping -c1 -W3 -q "$t" >/dev/null 2>&1 && return 0; done
+    return 1
+}
+# "healthy", "unhealthy", "starting" or the container state when it is not running
+vpn_status() {
+    ct 20 docker inspect -f '{{if .State.Running}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' gluetun 2>/dev/null
+}
+
+[ "$(pct status $CT 2>/dev/null)" = "status: running" ] || exit 0
+status=$(vpn_status)
+[ -n "$status" ] || { echo "cannot read gluetun status"; exit 0; }
+
+if [ "$status" = healthy ]; then
+    if [ -f "$STATE/alerted" ]; then
+        ntfy "batcave: VPN vėl veikia" "gluetun vėl prisijungęs (neveikė ~$(mins_since "$STATE/down_since") min.)."
+        echo "recovered"
+    fi
+    rm -f "$STATE/down_since" "$STATE/alerted" "$STATE/last_heal"
+    if [ "$(ct 20 docker inspect -f '{{.State.Running}}' qbittorrent 2>/dev/null)" = true ]; then
+        ct 20 docker exec qbittorrent test -e /sys/class/net/tun0
+        rc=$?
+        if [ $rc -eq 1 ]; then   # 1 = really missing; anything else = exec problem
+            if [ -f "$STATE/qbit_bad" ]; then
+                echo "qbittorrent has no tun0 while gluetun is healthy -> restarting qbittorrent"
+                ct 60 docker restart qbittorrent >/dev/null
+                rm -f "$STATE/qbit_bad"
+            else
+                touch "$STATE/qbit_bad"
+            fi
+        else
+            rm -f "$STATE/qbit_bad"
+        fi
+    fi
+    exit 0
+fi
+
+# Without home internet the VPN cannot work either: internet-watchdog's job. Start counting afterwards.
+if ! internet_up; then
+    [ -f "$STATE/alerted" ] || rm -f "$STATE/down_since"
+    exit 0
+fi
+
+[ -f "$STATE/down_since" ] || { echo "$now" > "$STATE/down_since"; echo "gluetun is $status, starting timer"; }
+down=$(mins_since "$STATE/down_since")
+[ "$down" -ge "$FAIL_MIN" ] || exit 0
+
+case $status in
+healthy|unhealthy|starting) ;;
+*)  if [ ! -f "$STATE/alerted" ]; then
+        touch "$STATE/alerted"
+        echo "gluetun container is $status - alert only"
+        ntfy "batcave: gluetun sustabdytas" "gluetun konteineris neveikia (būsena: $status), todėl qBittorrent neturi interneto. Automatiškai nepaleidžiu, nes gal sustabdei pats." high
+    fi
+    exit 0 ;;
+esac
+
+[ "$(mins_since "$STATE/last_heal")" -ge "$RETRY_MIN" ] || exit 0
+echo "$now" > "$STATE/last_heal"
+echo "gluetun $status for ${down} min -> refreshing PIA servers and restarting"
+
+list="serverių sąrašas atnaujintas"
+ct 100 sh -c '
+    img=$(docker inspect -f "{{.Image}}" gluetun) &&
+    vol=$(docker inspect -f "{{range .Mounts}}{{if eq .Destination \"/gluetun\"}}{{.Name}}{{end}}{{end}}" gluetun) &&
+    [ -n "$vol" ] &&
+    timeout 90 docker run --rm -v "$vol:/gluetun" "$img" update -enduser -providers "private internet access"
+' || { list="serverių sąrašo atnaujinti nepavyko"; echo "server list refresh failed"; }
+
+ct 60 docker restart gluetun >/dev/null || echo "gluetun restart failed"
+for _ in $(seq 1 30); do
+    status=$(vpn_status); [ "$status" = healthy ] && break
+    sleep 3
+done
+# qbittorrent still holds the old namespace; leave it alone if the user stopped it
+[ "$(ct 20 docker inspect -f '{{.State.Running}}' qbittorrent 2>/dev/null)" = true ] \
+    && ct 60 docker restart qbittorrent >/dev/null
+
+if [ "$status" = healthy ]; then
+    echo "fixed"
+    ntfy "batcave: VPN sutvarkytas" "gluetun neveikė ~${down} min. Automatiškai: $list, gluetun ir qBittorrent perkrauti. VPN vėl veikia."
+    rm -f "$STATE/down_since" "$STATE/alerted" "$STATE/last_heal"
+else
+    echo "still $status after the fix"
+    if [ ! -f "$STATE/alerted" ]; then
+        touch "$STATE/alerted"
+        ntfy "batcave: VPN neveikia" "gluetun neprisijungia ~${down} min. ($list, perkrautas, bet nepadėjo). qBittorrent neturi interneto. Bandysiu kas ${RETRY_MIN} min. ir parašysiu, kai veiks. Patikrink PIA prenumeratą ir slaptažodį." high
+    fi
+fi

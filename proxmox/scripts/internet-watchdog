@@ -1,0 +1,123 @@
+#!/bin/bash
+# Self-healing for the home uplink: server -> (cable) ASUS RT-AX55 media bridge -> (5 GHz) Huawei B525 LTE.
+# Run every minute by internet-watchdog.timer. State: /var/lib/internet-watchdog. DRY_RUN=1 = no reboots.
+#   gw up, internet down FAIL_MIN           -> reboot Huawei (LTE session hang, 2026-10-04: 38 h outage)
+#   still down ASUS_AFTER_MIN after that    -> reboot ASUS (bridge state)
+#   gw down GW_FAIL_MIN, ASUS answers       -> reboot ASUS (bridge lost its uplink)
+#   ASUS down too                           -> nothing to do (cable/NIC on this side)
+GW=192.168.8.1
+ASUS=$(/usr/local/sbin/asus-ip)   # by MAC: its DHCP lease changes on every Huawei reset
+TARGETS="1.1.1.1 9.9.9.9 8.8.8.8"
+FAIL_MIN=10        # gw up, internet down -> Huawei
+ASUS_AFTER_MIN=20  # Huawei rebooted, still down this long -> ASUS
+GW_FAIL_MIN=5      # gw unreachable, ASUS reachable -> ASUS
+COOLDOWN_MIN=45    # per device
+GRACE_MIN=10       # no action at all this soon after any reboot (planned or ours): routers boot ~2-3 min
+MAX_PER_DAY=3      # per device, e.g. when the whole Omnitel cell is down
+STATE=/var/lib/internet-watchdog
+mkdir -p "$STATE"
+now=$(date +%s)
+
+ntfy() {  # title, message, priority
+    local topic; topic=$(cat /root/ntfy-topic 2>/dev/null) || return 0
+    curl -s -m 20 -H "Title: $1" -H "Priority: ${3:-default}" -H "Tags: globe_with_meridians" \
+        -d "$2" "https://ntfy.sh/$topic" >/dev/null
+}
+reachable() { ping -c2 -W2 -q "$1" >/dev/null 2>&1; }
+internet_up() {
+    local t
+    for t in $TARGETS; do ping -c1 -W3 -q "$t" >/dev/null 2>&1 && return 0; done
+    return 1
+}
+mins_since() { echo $(( (now - $(cat "$1" 2>/dev/null || echo 0)) / 60 )); }
+
+may_reboot() {  # dev -> 0 if cooldown and daily cap allow it
+    local dev=$1 recent
+    [ "$(mins_since "$STATE/last_reboot_$dev")" -ge "$COOLDOWN_MIN" ] || return 1
+    recent=$(awk -v t=$((now - 86400)) '$1 > t' "$STATE/reboots_$dev.log" 2>/dev/null | wc -l)
+    if [ "$recent" -ge "$MAX_PER_DAY" ]; then
+        echo "$dev: already $recent reboots in 24 h - not rebooting again"
+        return 1
+    fi
+}
+
+do_reboot() {  # dev, reason
+    local dev=$1
+    echo "$2 -> rebooting $dev"
+    if [ "${DRY_RUN:-0}" = 1 ]; then echo "DRY_RUN: would run ${dev}-ctl reboot"; return; fi
+    # record before calling: the router may drop the connection mid-reply, and a retry storm
+    # (or blaming ASUS while Huawei boots) is worse than one missed reboot
+    echo "$now" > "$STATE/last_reboot_$dev"
+    echo "$now" >> "$STATE/reboots_$dev.log"
+    echo "$dev $(date '+%m-%d %H:%M')" >> "$STATE/actions_this_outage"
+    "/usr/local/sbin/${dev}-ctl" reboot || echo "${dev}-ctl reboot returned an error (may still have rebooted)"
+}
+
+# Every Huawei reboot (planned, ours or a power cut) resets it to factory defaults: admin/admin with
+# limited rights that cannot reboot it. Redo the quick-setup step as soon as it answers again.
+# Max one try per 10 min and 3 in a row (failed logins lock the router), then ask the user.
+if curl -s -m4 "http://$GW/api/device/basic_information" | grep -q '<restore_default_status>1<'; then
+    fails=$(cat "$STATE/setup_fails" 2>/dev/null || echo 0)
+    if [ "$fails" -lt 3 ] && [ "$(mins_since "$STATE/last_setup_try")" -ge 10 ]; then
+        echo "$now" > "$STATE/last_setup_try"
+        if /usr/local/sbin/huawei-ctl setup; then
+            echo "Huawei was in factory-default state - quick setup redone"
+            rm -f "$STATE/setup_fails"
+        else
+            echo $((fails + 1)) > "$STATE/setup_fails"
+            echo "huawei-ctl setup FAILED (attempt $((fails + 1))/3)"
+            [ $((fails + 1)) -ge 3 ] && internet_up && ntfy "batcave: Huawei reikia quick setup" \
+                "Huawei po perkrovimo grįžo į gamyklinius nustatymus, o automatinis setup nepavyko 3 kartus. Padaryk quick setup http://192.168.8.1 ir ištrink /var/lib/internet-watchdog/setup_fails." high
+        fi
+    fi
+else
+    rm -f "$STATE/setup_fails"
+fi
+
+if internet_up; then
+    # After a Huawei reset the WAN IP changes and tailscaled keeps long-polling control over a dead
+    # connection for ~8-10 min (batcave unreachable remotely). Restart it once that lasts 3 min.
+    if tailscale status 2>/dev/null | grep -q 'Unable to connect to the Tailscale coordination server'; then
+        [ -f "$STATE/ts_bad_since" ] || echo "$now" > "$STATE/ts_bad_since"
+        if [ "$(mins_since "$STATE/ts_bad_since")" -ge 3 ] && [ "$(mins_since "$STATE/last_ts_restart")" -ge 20 ]; then
+            echo "tailscale lost control plane for $(mins_since "$STATE/ts_bad_since") min while internet works - restarting tailscaled (host + CT109)"
+            echo "$now" > "$STATE/last_ts_restart"
+            systemctl restart tailscaled
+            pct exec 109 -- systemctl restart tailscaled 2>/dev/null || echo "CT109 tailscaled restart failed"
+            rm -f "$STATE/ts_bad_since"
+        fi
+    else
+        rm -f "$STATE/ts_bad_since"
+    fi
+    if [ -f "$STATE/down_since" ]; then
+        down=$(mins_since "$STATE/down_since")
+        msg="Interneto nebuvo ~${down} min."
+        [ -f "$STATE/actions_this_outage" ] && msg="$msg Automatiškai perkrauta: $(paste -sd, "$STATE/actions_this_outage" | sed 's/,/, /g')."
+        echo "internet back after ${down} min"
+        # only notify on real outages, not on single lost pings or planned reboots
+        [ "$down" -ge 5 ] && ntfy "batcave: internetas grįžo" "$msg"
+        rm -f "$STATE/down_since" "$STATE/actions_this_outage"
+    fi
+    exit 0
+fi
+
+[ -f "$STATE/down_since" ] || { echo "$now" > "$STATE/down_since"; echo "internet unreachable, starting timer"; }
+down_min=$(mins_since "$STATE/down_since")
+
+for dev in huawei asus; do
+    [ "$(mins_since "$STATE/last_reboot_$dev")" -lt "$GRACE_MIN" ] && exit 0
+done
+
+if reachable "$GW"; then
+    if [ "$down_min" -ge "$FAIL_MIN" ] && ! grep -q '^huawei' "$STATE/actions_this_outage" 2>/dev/null; then
+        may_reboot huawei && do_reboot huawei "internet down ${down_min} min, Huawei answers on LAN"
+    elif grep -q '^huawei' "$STATE/actions_this_outage" 2>/dev/null \
+         && [ "$(mins_since "$STATE/last_reboot_huawei")" -ge "$ASUS_AFTER_MIN" ]; then
+        may_reboot asus && do_reboot asus "still no internet ${down_min} min, Huawei reboot did not help"
+    fi
+elif [ -n "$ASUS" ] && reachable "$ASUS"; then
+    [ "$down_min" -ge "$GW_FAIL_MIN" ] && may_reboot asus \
+        && do_reboot asus "Huawei unreachable ${down_min} min but ASUS ($ASUS) answers - bridge lost its uplink"
+else
+    echo "neither Huawei nor ASUS reachable (${down_min} min) - cable/NIC on server side, nothing to reboot"
+fi

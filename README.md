@@ -26,9 +26,10 @@
 | **Pi-hole**             | DNS sinkhole for ad-blocking and local hostname resolution          |
 | **Immich**              | Self-hosted photo and video backup platform (Quick Sync transcoding)|
 | **Jellyfin**            | Media server for movies and TV shows (Quick Sync transcoding)       |
+| **Byparr**              | Solves Cloudflare checks for Prowlarr                               |
 | **Seerr**               | Nice UI for requesting new movies and TV shows (Jellyseerr successor)|
 | **Vaultwarden**         | Self-hosted Bitwarden-compatible password manager                   |
-| **Stirling-PDF**        | Web toolbox for merging, splitting and converting PDFs              |
+| **BentoPDF**            | Web toolbox for merging, splitting and converting PDFs              |
 | **Finance app**         | My own [finance-web-app](https://github.com/lukrencijus/finance-web-app) (Next.js), self-hosted |
 | **Portainer**           | Docker web UI, makes managing containers incredibly simple          |
 | **qBittorrent**         | Torrent client, routed through a gluetun VPN tunnel                 |
@@ -38,6 +39,7 @@
 | **Bazarr**              | Automatically downloads subtitles for media library                 |
 | **Prometheus**          | Scrapes metrics and probes every service, alerts via Discord        |
 | **Grafana**             | Creates clean dashboards to visualize server stats and performance  |
+| **DietPi**              | Raspberry Pi Zero 2 W that watches the server from the outside      |
 | **Ubuntu Server**       | Linux sandbox for playing around (normally stopped)                 |
 
 ## Guests
@@ -52,9 +54,9 @@
 | 106 | LXC | docker | 2 cores, 4 GB | [media-stack](docker/media-stack) via Portainer |
 | 107 | LXC | docker2 | 2 cores, 2 GB | [monitoring](docker/monitoring) via Portainer |
 | 108 | LXC | ubuntu | 2 cores, 512 MB | Sandbox |
-| 109 | LXC | finance | 2 cores, 2 GB | Finance app |
-| 110 | LXC | vaultwarden | 1 core, 512 MB | Vaultwarden |
-| 111 | LXC | stirling-pdf | 2 cores, 2 GB | Stirling-PDF |
+| 109 | LXC | finance | 2 cores, 2 GB | [Finance app](lxc/finance) |
+| 110 | LXC | vaultwarden | 1 core, 512 MB | [Vaultwarden](docker/vaultwarden) |
+| 111 | LXC | bentopdf | 1 core, 512 MB | [BentoPDF](docker/bentopdf) |
 
 Most LXCs were created with [community-scripts/ProxmoxVE](https://github.com/community-scripts/ProxmoxVE).
 
@@ -62,15 +64,28 @@ Most LXCs were created with [community-scripts/ProxmoxVE](https://github.com/com
 
 ```
 proxmox/
-  scripts/          Host scripts: LXC updates, config backup, fstrim, TrueNAS watchdog
-  config/etc/       Host config: systemd units, sysctl tuning, NFS mounts, storage, ZFS
+  scripts/          Host scripts: app updates with rollback, watchdogs, router control, backups
+  config/etc/       Host config: guests, systemd units, cron, sysctl, storage, notifications
   README.md         What runs when (cron, timers, backup schedule)
-lxc/                Config applied inside every container
+lxc/                Config inside the containers (finance, immich, jellyfin, nginx, ...)
+dietpi/             Raspberry Pi that alerts when the server itself is down
 docker/
   media-stack/      Compose for the *arr stack, qBittorrent behind gluetun VPN
   monitoring/       Compose + configs for Prometheus, Alertmanager, Blackbox, Grafana
+  vaultwarden/, bentopdf/, portainer/
 docs/
   architecture.md   How storage, NFS and backups fit together
+  automation.md     Updates, watchdogs and alerts: what repairs itself and who gets told
 ```
 
-Secrets (VPN credentials, webhook URLs) are kept out of git, see `.env.example` files.
+## Placeholders
+
+This is a cleaned copy of the live config. Secrets are kept out of git, and some private values are replaced:
+
+| Placeholder | Meaning |
+| :--- | :--- |
+| `${OPENVPN_USER}` and other `${...}` in compose files | Values from an `.env` file, see the `.env.example` next to it |
+| `CHANGE_ME` in `alertmanager.yml` | Discord webhook |
+| `aa:bb:cc:dd:ee:ff`, `XX:XX:XX:XX:XX:XX` | MAC addresses |
+| `<serial>`, `DIETPI_TAILSCALE_IP` | Disk serials, Tailscale address |
+| `/root/ntfy-topic`, `/root/.huawei-pass`, `/root/.asus-pass` | Files that exist only on the server; the scripts read secrets from them |
